@@ -1,0 +1,177 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.78in]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{natbib}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=teal!70!black,
+  urlcolor=blue!70!black
+}
+
+\title{\textbf{Single-Transformer Cellular Automata: Multi-Stream Attention-Mask Swarms Inside One Forward Pass}}
+\author{
+  Multi-Stream Swarm Research Artifact\\
+  \texttt{https://github.com/solanaminter/multistream-cellular-swarm}
+}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Multi-agent LLM systems typically communicate by generating natural-language messages across sequential API calls, incurring high wall-clock latency, redundant prompt encoding, and $O(R \cdot N)$ KV-cache duplication across $R$ rounds and $N$ agents. We investigate whether a $3\times 3$ spatial grid of $N=9$ reasoning agents can instead execute as a \emph{cellular automaton inside a single forward pass} of an unmodified pretrained transformer (\texttt{Qwen2.5-3B-Instruct}, 36 layers) by packing all 9 streams behind a shared prefix with custom 4D block-causal attention masks. Across 4,212 single-pass evaluations spanning 4 coupling topologies (\textsc{Isolated}, \textsc{2D von Neumann Lattice}, \textsc{Sparse Hub-and-Spoke}, \textsc{Dense All-to-All}) and 5 Byzantine fault-injection levels ($f \in \{0,\dots,4\}$ corrupted cells, 3 seeds), we uncover four findings:
+(1) \textbf{Local spatial coupling outperforms dense and sequential baselines}: at $f=0$, \textsc{2D von Neumann} reaches \textbf{97.5\%} majority consensus vs.\ 72.8\% for \textsc{Dense} ($+24.7\text{pp}$, McNemar $p=1.1\times 10^{-5}$), 63.3\% for 2-round \textsc{Sequential Multi-Turn}, and 18.5\% for \textsc{Isolated}; at $f=1/9$ Byzantine corruption, \textsc{2D von Neumann} holds \textbf{60.1\%} while \textsc{Dense} collapses to 23.9\% ($+36.2\text{pp}$, $p<10^{-6}$), yielding the highest single-pass Byzantine Resilience AUC (37.5\% vs.\ 22.6\% \textsc{Dense}).
+(2) \textbf{Efficiency}: single-pass packing achieves \textbf{54.1$\times$ lower wall-clock latency} (80.8\,ms vs.\ 4,372\,ms), \textbf{5.4$\times$ fewer tokens} (477 vs.\ 2,575), and \textbf{5.2$\times$ smaller KV-cache footprint} (17.4\,MB vs.\ 90.5\,MB) than sequential 2-round message passing.
+(3) \textbf{Spatial belief waves \& percolation}: Logit Lens probing reveals stepped belief propagation across Manhattan distances $d=0\to 2$ at 2.0\,hops/layer ($R^2=0.75$) in \textsc{2D von Neumann} versus instantaneous global contagion in \textsc{Dense}, alongside sharp percolation-like consensus collapse between $f=1/9$ and $f=2/9$.
+(4) \textbf{RoPE phase collision}: sharing identical position IDs across parallel streams causes $\Delta p=0$ self/neighbor collision that drops \textsc{2D von Neumann} clean accuracy from 100.0\% to 40.0\%, whereas disjoint-offset RoPE resolves collision zero-shot; adding a cross-cell attention bias $\beta=-1.0$ further more than doubles $f=2/9$ consensus accuracy (17.5\% $\to$ 37.5\%).
+\end{abstract}
+
+\section{Introduction}
+Orchestrating multiple LLM agents through debate or message passing improves distributed reasoning and factuality \citep{du2024improving,wu2023autogen}, yet executing $N$ agents over $R$ rounds requires $O(RN)$ autoregressive passes and repeatedly re-encodes shared context \citep{gim2024prompt}. Meanwhile, neural cellular automata \citep{mordvintsev2020growing} demonstrate that local 2D neighborhood updates can drive robust global consensus without centralized bottlenecks.
+
+We bridge these paradigms by treating transformer depth $\ell \in \{1,\dots,L\}$ as cellular-automaton time inside \emph{one} forward pass. Given a pretrained decoder-only transformer \citep{vaswani2017attention,qwen2024qwen25}, we pack a shared task prefix $P$ and $N=9$ reasoning cells $C_0,\dots,C_8$ (arranged on a $3\times 3$ lattice) into a single sequence of length $T = L_P + 9L_C$ and govern inter-cell communication purely through a custom 4D additive attention mask $M \in \{0, \beta, -\infty\}^{1\times 1\times T\times T}$. At each layer $\ell$, cell $c$ attends only to $P$, itself, and its graph neighbors $\mathcal{N}_{\mathcal{G}}(c)$. Across $L=36$ layers, repeated 1-hop attention composes into multi-hop belief waves across the spatial grid without generating a single intermediate token.
+
+We test whether a sparse \textsc{2D von Neumann Lattice} (4-neighbor coupling, 24 directed edges) achieves higher Byzantine fault tolerance \citep{lamport1982byzantine} and lower compute overhead than \textsc{Dense All-to-All} (72 edges), \textsc{Sparse Hub-and-Spoke} (16 edges), \textsc{Isolated} (0 edges), and a 2-round \textsc{Sequential Multi-Turn} baseline.
+
+\section{Method: Multi-Stream 4D Attention Masks}
+Let $\mathcal{G} = (V, E)$ be a directed communication graph over the $3\times 3$ grid $V=\{0,\dots,8\}$ with coordinates $(r_c, k_c) = (\lfloor c/3 \rfloor, c \bmod 3)$. We compare four graphs:
+\begin{itemize}
+  \item \textbf{Isolated}: $E = \emptyset$ (0 edges; independent streams).
+  \item \textbf{2D von Neumann Lattice}: $(c,c')\in E \iff |r_c-r_{c'}|+|k_c-k_{c'}|=1$ (24 directed edges, avg.\ degree 2.67, diameter 4).
+  \item \textbf{Sparse Hub-and-Spoke}: center cell $4=(1,1)$ connects bidirectionally to all 8 outer cells (16 edges, diameter 2).
+  \item \textbf{Dense All-to-All}: $(c,c')\in E \iff c \neq c'$ (72 edges, diameter 1).
+\end{itemize}
+
+\paragraph{4D Additive Mask.}
+For query index $i$ and key index $j$ in the packed sequence $P \oplus C_0 \oplus \dots \oplus C_8$:
+\begin{equation}
+M_{i,j} =
+\begin{cases}
+0 & i,j \in P \text{ and } j \le i \\
+0 & i \in C_c,\ j \in P \\
+0 & i,j \in C_c \text{ and } \text{loc}(j) \le \text{loc}(i) \\
+\beta & i \in C_c,\ j \in C_{c'},\ (c,c') \in E,\ \text{valid}(i,j) \\
+-\infty & \text{otherwise.}
+\end{cases}
+\end{equation}
+Here $\beta \le 0$ is an optional cross-cell attention logit bias ($\beta=0$ by default), and $\text{valid}(i,j)$ enforces synchronous local causality ($\text{loc}(j) \le \text{loc}(i)$) except at each cell's final readout token (\texttt{Answer:}), which attends to all non-padding tokens of $\mathcal{N}_{\mathcal{G}}(c)$.
+
+\paragraph{Disjoint-Offset RoPE vs.\ Phase Collision.}
+Rotary Position Embeddings (RoPE; \citealt{su2024roformer}) encode relative displacement $\Delta p = p_i - p_j$. A natural temptation when packing parallel streams is to assign identical local position IDs $p \in [L_P, L_P+L_C)$ to every cell. However, this causes $\Delta p = 0$ between aligned tokens in cell $c$ and neighbor $c'$---a configuration unseen during pretraining that produces severe \emph{RoPE phase collision}. Instead, assigning disjoint stream offsets $p(c, t) = L_P + c L_C + t$ preserves distinct relative phases across streams and unlocks zero-shot multi-stream reasoning.
+
+\paragraph{Layer-Wise Logit Lens \& Attention Flow.}
+To observe internal belief waves across all 36 layers, we apply the Logit Lens \citep{nostalgebraist2020logitlens,belrose2023eliciting}: at every layer $\ell \in \{1,\dots,36\}$, we project each cell's readout hidden state $h_c^{(\ell)}$ through the final RMSNorm and the 8 rows of \texttt{lm\_head} corresponding to options $\{A,B,C,D\}$ (with/without leading space), obtaining $p_c^{(\ell)} \in \Delta^3$ and Shannon entropy $H_c^{(\ell)} = -\sum_a p_c^{(\ell)}(a)\log_2 p_c^{(\ell)}(a)$ in bits.
+
+\section{Experimental Setup}
+All experiments run in \texttt{bfloat16} on an NVIDIA A10G GPU using \texttt{Qwen/Qwen2.5-3B-Instruct} (36 layers, $d=2048$, 16 Q / 2 KV GQA heads; \citealt{ainslie2023gqa,qwen2024qwen25}) with eager attention for exact 4D mask enforcement and inter-cell attention-flow extraction.
+
+\paragraph{Distributed Benchmarks.}
+We generate 240 deterministic tasks across four realistic domains (reactor valves, orbital relays, vault ciphers, chemical assays), split into two families:
+(1) \textbf{Distributed Elimination} (81 tasks $\times$ 3 seeds $\times$ 5 Byzantine levels $\times$ 4 topologies = 4,212 runs): each honest cell eliminates one distractor among $\{A,B,C,D\}$ in a balanced $(r+c)\bmod 3$ spatial pattern so no single cell uniquely determines $y^*$, while local neighborhoods cover all 3 distractors.
+(2) \textbf{Spatial Wave-Beacon} (60 tasks $\times$ 4 topologies): anchor cell $(0,0)$ holds the decisive clue identifying $y^*$ while the remaining 8 cells hold neutral standby readings, isolating spatial belief-wave propagation across Manhattan distances $d \in \{0,1,2,3,4\}$.
+
+\paragraph{Byzantine Fault Injection.}
+For $f \in \{0,1,2,3,4\}$ (0\% to 44.4\% corruption), $f$ randomly sampled cells (3 seeds: 42, 137, 2026) receive an adversarial override claim rejecting $y^*$ and endorsing a fixed distractor $y_{\text{adv}}$.
+
+\paragraph{Sequential Multi-Turn Baseline.}
+We benchmark a 2-round sequential von Neumann message-passing baseline on the same GPU (30 tasks): Round 1 runs 9 independent passes generating 14-token summaries; Round 2 runs 9 passes concatenating each cell's clue with its 4 neighbors' Round-1 summaries (18 total calls/task).
+
+\section{Results}
+
+\subsection{Byzantine Consensus \& Contagion Dynamics}
+Table~\ref{tab:main} and Figure~\ref{fig:byzantine} summarize swarm majority consensus accuracy, honest-cell adversarial capture, and compute efficiency.
+
+\begin{table*}[t]
+\centering
+\caption{\textbf{Main Quantitative Results on Qwen2.5-3B-Instruct (NVIDIA A10G).} Swarm majority consensus accuracy (\%) across Byzantine levels $f \in \{0..4\}$ (81 elimination tasks $\times$ 3 seeds = 4,212 single-pass runs; 30 tasks for 2-round sequential baseline), Mean Resilience AUC, and measured per-task efficiency.}
+\label{tab:main}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{lrrrrrrrrrr}
+\toprule
+\textbf{Topology / Method} & \textbf{Calls} & \textbf{Edges} & \textbf{Latency} & \textbf{Tokens} & \textbf{KV (MB)} & \textbf{$f{=}0/9$} & \textbf{$f{=}1/9$} & \textbf{$f{=}2/9$} & \textbf{$f{=}3/9$} & \textbf{AUC} \\
+\midrule
+\textbf{2D von Neumann (1 Pass)} & \textbf{1} & 24 & \textbf{80.8\,ms} & \textbf{477} & \textbf{17.4} & \textbf{97.5} & \textbf{60.1} & 20.2 & 7.4 & \textbf{37.5} \\
+Sparse Hub-and-Spoke (1 Pass) & 1 & 16 & 79.9\,ms & 477 & 17.4 & 56.8 & 47.3 & 21.0 & 5.8 & 26.2 \\
+Dense All-to-All (1 Pass) & 1 & 72 & 83.3\,ms & 477 & 17.4 & 72.8 & 23.9 & 10.7 & 3.3 & 22.6 \\
+Isolated Cells (1 Pass) & 1 & 0 & 80.2\,ms & 477 & 17.4 & 18.5 & 18.5 & 14.8 & 5.4 & 11.6 \\
+\midrule
+Sequential Multi-Turn (2-Rd) & 18 & 24 & 4372.1\,ms & 2575 & 90.5 & 63.3 & 55.0 & \textbf{53.3} & \textbf{15.0} & 39.3 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../figures/fig1_byzantine_consensus.png}
+  \caption{\textbf{Byzantine Consensus \& Contagion.} (A) Majority consensus accuracy with 95\% bootstrap CIs across $f\in\{0..4\}$ corrupted cells. \textsc{2D von Neumann} achieves 97.5\% at $f=0$ and 60.1\% at $f=1/9$, outperforming \textsc{Dense} by $+24.7\text{pp}$ and $+36.2\text{pp}$. (B) Adversarial capture into honest cells: \textsc{Dense} suffers immediate global contagion (54\% at $f=1/9$ to 88\% at $f=4/9$), whereas local coupling suppresses contagion by 26--31\,pp.}
+  \label{fig:byzantine}
+\end{figure*}
+
+In clean operation ($f=0$), \textsc{2D von Neumann} reaches \textbf{97.5\%} majority accuracy---surpassing \textsc{Dense} (72.8\%, McNemar $p=1.1\times 10^{-5}$), \textsc{Hub-Spoke} (56.8\%), \textsc{Sequential} (63.3\%), and \textsc{Isolated} (18.5\%). Under a single Byzantine fault ($f=1/9$), \textsc{Dense} collapses by $-49.0\text{pp}$ to 23.9\% because every cell directly attends to the corrupted stream, whereas \textsc{2D von Neumann} retains \textbf{60.1\%} ($+36.2\text{pp}$ over \textsc{Dense}, $p<10^{-6}$; honest-cell accuracy $+20.0\text{pp}$, paired $t$-test $p<10^{-6}$). At $f=2/9$, \textsc{2D von Neumann} still nearly doubles \textsc{Dense} (20.2\% vs.\ 10.7\%, $p=0.0022$) with $+18.7\text{pp}$ higher individual honest-cell accuracy ($p<10^{-6}$).
+
+\subsection{Spatial Belief-Wave Propagation Across Layers}
+Figure~\ref{fig:waves} traces Logit Lens ground-truth belief $P(y^*)$ across all 36 layers on the 60 Wave-Beacon tasks grouped by Manhattan distance $d \in \{0,1,2,3,4\}$ from anchor cell $(0,0)$.
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../figures/fig2_layer_belief_waves.png}
+  \caption{\textbf{Spatial Belief-Wave Propagation Inside One Forward Pass.} Logit Lens $P(y^*)$ across 36 layers grouped by Manhattan distance $d$ from anchor $(0,0)$ on 60 wave-beacon tasks. \textsc{2D von Neumann} exhibits a stepped spatial wave ($d=0\to 1\to 2$ at 2.0\,hops/layer, $R^2=0.75$) with distance attenuation, whereas \textsc{Dense} couples all distances instantaneously at layer 31 and \textsc{Isolated} shows zero propagation beyond $d=0$.}
+  \label{fig:waves}
+\end{figure*}
+In \textsc{2D von Neumann}, the belief surge emerges sharply at layers 31--35: $d=0$ reaches 98\%, 1-hop neighbors ($d=1$) follow to 94\%, 2-hop diagonals ($d=2$) peak at 58\% one layer later (empirical wave velocity $v = 2.00\text{ hops/layer}$, $R^2=0.75$), and $d=3$ reaches 31\% while opposite corner $d=4$ remains attenuated. In contrast, \textsc{Dense} lifts all distances $d=0..4$ simultaneously at layer 31---the exact mechanism that accelerates Byzantine poison spread in Figure~\ref{fig:byzantine}B.
+
+\subsection{Entropy Collapse \& Percolation-Like Transitions}
+Figure~\ref{fig:entropy} shows layer-wise Shannon entropy $H^{(\ell)}$ and honest-cell phase transitions across Byzantine density. Coupled topologies exhibit sharp entropy dips around layers 20 and 33--34 as cells commit to consensus, while \textsc{Isolated} stays elevated ($\sim 1.56$ bits). Consistent with finite-grid percolation \citep{stauffer1994introduction}, \textsc{Dense} crosses 50\% accuracy at critical Byzantine fraction $f_c = 5.2\%$, \textsc{Hub-Spoke} at $f_c = 8.0\%$, and \textsc{2D von Neumann} delays collapse nearly $2.7\times$ further to $f_c = 13.9\%$ (steepest drop $-39.9\text{pp}$ across $f=1\to 2$).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../figures/fig3_entropy_and_percolation.png}
+  \caption{\textbf{Entropy Collapse \& Phase Transitions.} (A) Mean Shannon entropy across 36 layers ($f=0$ solid, $f=3$ dashed). (B) Individual honest-cell accuracy vs.\ Byzantine fraction showing sharp percolation-like collapse.}
+  \label{fig:entropy}
+\end{figure*}
+
+\subsection{Compute \& KV-Cache Efficiency Frontier}
+As shown in Figure~\ref{fig:pareto}, single-pass packing processes all 9 agents in \textbf{80.8\,ms} (477 tokens, 17.35\,MB KV cache) versus \textbf{4,372.1\,ms} (2,575 tokens, 90.53\,MB KV cache) for 2-round sequential message passing: a \textbf{54.1$\times$ latency speedup}, \textbf{5.4$\times$ token reduction}, and \textbf{5.2$\times$ KV-cache reduction}, while using $3.0\times$ fewer cross-cell attention edges than \textsc{Dense}.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../figures/fig4_efficiency_pareto.png}
+  \caption{\textbf{Speed-Accuracy Pareto Frontier \& Overhead.} Single-forward-pass \textsc{2D von Neumann} sits at the Pareto knee: 54.1$\times$ faster, 5.4$\times$ fewer tokens, and 5.2$\times$ smaller KV footprint than sequential multi-turn.}
+  \label{fig:pareto}
+\end{figure*}
+
+\subsection{Mechanistic Ablations}
+Figure~\ref{fig:ablations} reports three targeted ablations ($n=40$ tasks each):
+\begin{enumerate}
+  \item \textbf{RoPE Phase Collision (Panel A)}: Sharing identical position IDs across streams collapses clean \textsc{2D von Neumann} consensus from \textbf{100.0\% to 40.0\%} and \textsc{Dense} from \textbf{80.0\% to 25.0\%}, confirming that disjoint stream position offsets are essential for zero-shot multi-stream packing.
+  \item \textbf{Cross-Cell Attention Bias $\beta$ (Panel B)}: Adding a mild negative bias $\beta=-1.0$ on cross-cell edges creates a sweet spot---keeping clean accuracy at 90.0\% while \textbf{more than doubling} $f=2/9$ Byzantine consensus from \textbf{17.5\% to 37.5\%} and raising $f=3/9$ from 7.5\% to 20.0\%. Over-damping ($\beta=-4.0$) reverts toward isolated performance (37.5\% clean).
+  \item \textbf{Targeted Hub Attack (Panel C)}: Corrupting the single center cell $(1,1)$ collapses \textsc{Hub-Spoke} to \textbf{5.0\%} (9.1\% honest-cell acc), whereas \textsc{2D von Neumann} preserves \textbf{47.5\%} ($9.5\times$ higher) and \textbf{65.0\%} when corner $(0,0)$ is corrupted.
+\end{enumerate}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../figures/fig5_ablations_and_attention.png}
+  \caption{\textbf{Mechanistic Ablations.} (A) Disjoint-offset RoPE vs.\ shared-position RoPE collision. (B) Cross-cell logit bias $\beta$ sweep on \textsc{2D von Neumann} showing peak Byzantine resilience at $\beta=-1.0$. (C) Targeted hub-cell $(1,1)$ attack exposing \textsc{Hub-Spoke}'s single point of failure (5\%) vs.\ \textsc{2D von Neumann} (48\%).}
+  \label{fig:ablations}
+\end{figure*}
+
+\section{Limitations \& Future Work}
+Our experiments evaluate an unmodified pretrained checkpoint (\texttt{Qwen2.5-3B-Instruct}) zero-shot without fine-tuning for multi-stream masks. Because belief emergence concentrates in the final layers (31--35), finite-radius 2D waves attenuate beyond 2--3 hops on zero-shot weights, and heavy Byzantine fractions ($f \ge 2/9$) still degrade single-pass consensus faster than explicit natural-language summarization in 2-round sequential debate (which retains 53.3\% at $f=2/9$, albeit at $54\times$ higher latency). Promising next steps include lightweight LoRA fine-tuning on sparse 2D masks to initiate wave propagation in earlier layers, learned per-edge gating ($\beta_{ij}$) for adaptive Byzantine filtering, and block-sparse FlexAttention kernels for larger $5\times 5$ or $10\times 10$ cellular grids.
+
+\section{Conclusion}
+Packing a $3\times 3$ spatial swarm into a single forward pass with 4D von Neumann attention masks and disjoint-offset RoPE transforms a standard open transformer into a high-speed neural cellular automaton. It achieves 97.5\% clean consensus, $+36.2\text{pp}$ higher Byzantine robustness than dense attention at $f=1/9$, $54.1\times$ lower latency and $5.4\times$ lower token overhead than sequential multi-agent message passing, and rich layer-wise spatial wave dynamics.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}

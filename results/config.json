@@ -1,0 +1,1 @@
+{"model_name": "Qwen/Qwen2.5-3B-Instruct", "num_layers": 36, "hidden_size": 2048, "num_attention_heads": 16, "num_key_value_heads": 2, "n_elim_tasks": 81, "n_wave_tasks": 60, "seeds": [42, 137, 2026], "byzantine_levels": [0, 1, 2, 3, 4], "seq_eval_tasks": 30, "sec_per_single_pass": 0.0802}
